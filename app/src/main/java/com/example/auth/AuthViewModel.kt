@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.model.*
 import com.example.repository.AcademyRepository
 import com.google.firebase.auth.FirebaseAuth
@@ -290,8 +291,14 @@ class AuthViewModel(
         }
 
         if (role == UserRole.ADMIN) {
-            val adminCodes = listOf("RDA2026", "ADMIN123", "RDAADMIN", "ADMIN2026")
-            if (securityCode.trim().uppercase() !in adminCodes) {
+            val expectedCode = BuildConfig.ADMIN_REGISTRATION_CODE
+            if (expectedCode.isBlank()) {
+                _authState.value = AuthState.Error(
+                    "ADMIN self-registration is disabled. Register as a student and ask an existing administrator to grant admin access."
+                )
+                return
+            }
+            if (!constantTimeEquals(securityCode.trim(), expectedCode)) {
                 _authState.value = AuthState.Error("Invalid Security Passcode for ADMIN registration.")
                 return
             }
@@ -496,6 +503,9 @@ class AuthViewModel(
             }
         }
     }
+
+    private fun constantTimeEquals(a: String, b: String): Boolean =
+        java.security.MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
 
     fun logout() {
         try {

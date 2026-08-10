@@ -1,6 +1,9 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
+fun resolveConfigValue(name: String, default: String): String =
+  System.getenv(name) ?: (project.findProperty(name) as String?) ?: default
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.android)
@@ -23,6 +26,28 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    // Non-secret Cloudinary configuration (cloud name and unsigned upload preset are
+    // public values). The Cloudinary API key/secret must never be packaged in the APK.
+    buildConfigField(
+      "String",
+      "CLOUDINARY_CLOUD_NAME",
+      "\"${resolveConfigValue("CLOUDINARY_CLOUD_NAME", "lctewf11")}\""
+    )
+    buildConfigField(
+      "String",
+      "CLOUDINARY_UPLOAD_PRESET",
+      "\"${resolveConfigValue("CLOUDINARY_UPLOAD_PRESET", "rda_app_upload")}\""
+    )
+
+    // Passcode required to self-register an ADMIN account. Supplied at build time via
+    // the ADMIN_REGISTRATION_CODE environment variable / Gradle property; when empty,
+    // ADMIN self-registration is disabled and roles must be granted by an existing admin.
+    buildConfigField(
+      "String",
+      "ADMIN_REGISTRATION_CODE",
+      "\"${resolveConfigValue("ADMIN_REGISTRATION_CODE", "")}\""
+    )
   }
 
   signingConfigs {
