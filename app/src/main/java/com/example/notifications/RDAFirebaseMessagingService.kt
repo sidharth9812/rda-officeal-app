@@ -14,7 +14,7 @@ class RDAFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        Log.d(TAG, "New FCM Token generated: $token")
+        Log.d(TAG, "New FCM token generated")
         saveTokenToFirestore(token)
     }
 

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
+import com.example.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -20,12 +21,14 @@ import java.util.concurrent.TimeUnit
 /**
  * CloudinaryService handles unsigned image uploads to Cloudinary with
  * bitmap resizing and JPEG compression for efficient storage usage.
+ *
+ * Only unsigned uploads are performed: the Cloudinary API secret must never be
+ * shipped inside the APK, since anything bundled in the app can be extracted
+ * and used to forge signed requests against the whole Cloudinary account.
  */
 class CloudinaryService(
-    val cloudName: String = "lctewf11",
-    val uploadPreset: String = "rda_app_upload",
-    val apiKey: String = "459126254263285",
-    val apiSecret: String = "JCnI6qB7nJsfH8p7Mh4ROfGyFPQ"
+    val cloudName: String = BuildConfig.CLOUDINARY_CLOUD_NAME,
+    val uploadPreset: String = BuildConfig.CLOUDINARY_UPLOAD_PRESET
 ) {
     private val uploadUrl = "https://api.cloudinary.com/v1_1/$cloudName/image/upload"
 
@@ -35,12 +38,6 @@ class CloudinaryService(
             .writeTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .build()
-    }
-
-    private fun sha1(input: String): String {
-        val md = java.security.MessageDigest.getInstance("SHA-1")
-        val digest = md.digest(input.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
     }
 
     /**
@@ -70,8 +67,8 @@ class CloudinaryService(
     }
 
     /**
-     * Uploads a raw bitmap to Cloudinary after compressing/resizing it.
-     * Tries unsigned upload first; if rejected, automatically falls back to signed API upload.
+     * Uploads a raw bitmap to Cloudinary after compressing/resizing it using the
+     * unsigned upload preset configured for this app.
      */
     suspend fun uploadBitmap(
         bitmap: Bitmap,
@@ -85,7 +82,6 @@ class CloudinaryService(
 
             onProgress?.invoke(0.5f)
 
-            // 1. Try Unsigned Upload First
             val unsignedRequestBody = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("upload_preset", uploadPreset)
@@ -103,69 +99,31 @@ class CloudinaryService(
 
             val response = client.newCall(unsignedRequest).execute()
             val responseBodyStr = response.body?.string()
+            onProgress?.invoke(0.9f)
 
             if (response.isSuccessful && !responseBodyStr.isNullOrBlank()) {
                 val json = JSONObject(responseBodyStr)
                 val secureUrl = json.optString("secure_url")
                 if (secureUrl.isNotBlank()) {
                     onProgress?.invoke(1.0f)
-                    Log.d("CloudinaryService", "Unsigned upload successful: $secureUrl")
+                    Log.d("CloudinaryService", "Unsigned upload successful")
                     return@withContext Result.success(secureUrl)
                 }
             }
 
-            // 2. Fallback to Signed Upload using API Key & Secret
-            Log.w("CloudinaryService", "Unsigned upload failed ($responseBodyStr), trying signed upload fallback...")
-            onProgress?.invoke(0.7f)
-
-            val timestamp = (System.currentTimeMillis() / 1000).toString()
-            val toSign = "timestamp=$timestamp$apiSecret"
-            val signature = sha1(toSign)
-
-            val signedRequestBody = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("api_key", apiKey)
-                .addFormDataPart("timestamp", timestamp)
-                .addFormDataPart("signature", signature)
-                .addFormDataPart(
-                    "file",
-                    filename,
-                    compressedBytes.toRequestBody("image/jpeg".toMediaType())
-                )
-                .build()
-
-            val signedRequest = Request.Builder()
-                .url(uploadUrl)
-                .post(signedRequestBody)
-                .build()
-
-            val signedResponse = client.newCall(signedRequest).execute()
-            onProgress?.invoke(0.9f)
-
-            val signedResponseBodyStr = signedResponse.body?.string()
-            if (signedResponse.isSuccessful && !signedResponseBodyStr.isNullOrBlank()) {
-                val json = JSONObject(signedResponseBodyStr)
-                val secureUrl = json.optString("secure_url")
-                if (secureUrl.isNotBlank()) {
-                    onProgress?.invoke(1.0f)
-                    Log.d("CloudinaryService", "Signed upload successful: $secureUrl")
-                    return@withContext Result.success(secureUrl)
-                }
-            }
-
-            val serverMsg = if (!signedResponseBodyStr.isNullOrBlank()) {
+            val serverMsg = if (!responseBodyStr.isNullOrBlank()) {
                 try {
-                    val errObj = JSONObject(signedResponseBodyStr).optJSONObject("error")
-                    errObj?.optString("message") ?: signedResponseBodyStr
+                    val errObj = JSONObject(responseBodyStr).optJSONObject("error")
+                    errObj?.optString("message") ?: responseBodyStr
                 } catch (e: Exception) {
-                    signedResponseBodyStr
+                    responseBodyStr
                 }
             } else {
-                "HTTP ${signedResponse.code}"
+                "HTTP ${response.code}"
             }
 
-            Log.e("CloudinaryService", "Both unsigned & signed upload failed: $serverMsg")
-            Result.failure(Exception("Cloudinary HTTP ${signedResponse.code}: $serverMsg"))
+            Log.e("CloudinaryService", "Unsigned upload failed: $serverMsg")
+            Result.failure(Exception("Cloudinary HTTP ${response.code}: $serverMsg"))
         } catch (e: Exception) {
             Log.e("CloudinaryService", "Upload exception", e)
             Result.failure(Exception(e.localizedMessage ?: "Network/Upload error occurred."))

@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
@@ -59,6 +58,29 @@ class GitHubUpdateManager(private val context: Context) {
         private const val GITHUB_API_URL = "https://api.github.com/repos/sidharth9812/rda-officeal-app/releases/latest"
         private const val TAG = "GitHubUpdateManager"
         private const val PREF_DISMISSED_VERSION = "dismissed_version"
+
+        /**
+         * Hosts allowed to serve update APKs. The download URL is admin-configurable
+         * through Firestore, so it is restricted to HTTPS on GitHub release hosts to
+         * prevent an attacker-controlled or plaintext URL from delivering an APK.
+         */
+        private val ALLOWED_DOWNLOAD_HOSTS = setOf(
+            "github.com",
+            "api.github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com"
+        )
+
+        internal fun isTrustedDownloadUrl(url: String): Boolean {
+            val parsed = try {
+                java.net.URI(url.trim())
+            } catch (e: Exception) {
+                return false
+            }
+            if (!"https".equals(parsed.scheme, ignoreCase = true)) return false
+            val host = parsed.host?.lowercase() ?: return false
+            return ALLOWED_DOWNLOAD_HOSTS.any { host == it || host.endsWith(".$it") }
+        }
     }
 
     private fun isVersionDismissed(version: String): Boolean {
@@ -114,6 +136,55 @@ class GitHubUpdateManager(private val context: Context) {
         }
     }
 
+    /**
+     * Verifies that the downloaded APK is signed with the same certificate as the
+     * currently installed app, so a swapped or repackaged APK is never handed to the
+     * package installer.
+     */
+    private fun isApkSignedBySameCertificate(file: File): Boolean {
+        return try {
+            val pm = context.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                android.content.pm.PackageManager.GET_SIGNATURES
+            }
+
+            val downloaded = pm.getPackageArchiveInfo(file.absolutePath, flags) ?: return false
+            val installed = pm.getPackageInfo(context.packageName, flags)
+
+            if (downloaded.packageName != context.packageName) {
+                Log.w(TAG, "Downloaded APK package name does not match the installed app")
+                return false
+            }
+
+            val downloadedSignatures = signaturesOf(downloaded)
+            val installedSignatures = signaturesOf(installed)
+
+            downloadedSignatures.isNotEmpty() &&
+                installedSignatures.isNotEmpty() &&
+                downloadedSignatures == installedSignatures
+        } catch (e: Exception) {
+            Log.w(TAG, "Error verifying APK signature: ${e.message}")
+            false
+        }
+    }
+
+    private fun signaturesOf(info: android.content.pm.PackageInfo): Set<String> {
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        } ?: return emptySet()
+
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        return signatures.map { signature ->
+            digest.digest(signature.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
     private fun getCandidateUrls(release: GitHubReleaseInfo): List<String> {
         val candidates = mutableListOf<String>()
 
@@ -147,7 +218,7 @@ class GitHubUpdateManager(private val context: Context) {
             candidates.add(primaryUrl)
         }
 
-        return candidates
+        return candidates.filter { isTrustedDownloadUrl(it) }
     }
 
     suspend fun downloadAndInstallApk(release: GitHubReleaseInfo) {
@@ -156,20 +227,14 @@ class GitHubUpdateManager(private val context: Context) {
                 _updateState.value = UpdateState.Downloading(0, "0 MB", release.apkSizeFormatted)
 
                 val candidates = getCandidateUrls(release)
-                val publicDownloadDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                val appDownloadDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-                    ?: context.getExternalCacheDir()
-                    ?: File(context.filesDir, "updates")
-
-                val updateDir = try {
-                    if (publicDownloadDir != null && (publicDownloadDir.exists() || publicDownloadDir.mkdirs())) {
-                        publicDownloadDir
-                    } else {
-                        appDownloadDir
-                    }
-                } catch (_: Exception) {
-                    appDownloadDir
+                if (candidates.isEmpty()) {
+                    _updateState.value = UpdateState.Error("Update download link is not a trusted HTTPS GitHub release URL.")
+                    return@withContext
                 }
+
+                // App-private storage only: a world-readable APK in shared storage can be
+                // replaced by another app between download and install.
+                val updateDir = File(context.filesDir, "updates")
                 updateDir.mkdirs()
                 val apkFile = File(updateDir, "rda_update.apk")
 
@@ -231,13 +296,11 @@ class GitHubUpdateManager(private val context: Context) {
                         inputStream.close()
                         response.close()
 
-                        apkFile.setReadable(true, false)
-
-                        if (isApkFileValid(apkFile)) {
+                        if (isApkFileValid(apkFile) && isApkSignedBySameCertificate(apkFile)) {
                             downloadSuccess = true
                             break
                         } else {
-                            Log.w(TAG, "File downloaded from $url is not a valid APK archive")
+                            Log.w(TAG, "File downloaded from $url is not a valid, correctly signed APK")
                             if (apkFile.exists()) apkFile.delete()
                         }
                     } catch (e: Exception) {
@@ -269,7 +332,7 @@ class GitHubUpdateManager(private val context: Context) {
     fun launchBrowserDownload(url: String) {
         try {
             var validUrl = url.trim()
-            if (validUrl.isBlank() || validUrl.contains("/releases/latest")) {
+            if (validUrl.isBlank() || validUrl.contains("/releases/latest") || !isTrustedDownloadUrl(validUrl)) {
                 validUrl = "https://github.com/sidharth9812/rda-officeal-app"
             }
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(validUrl)).apply {
@@ -290,10 +353,14 @@ class GitHubUpdateManager(private val context: Context) {
                 return
             }
 
-            apkFile.setReadable(true, false)
-
             if (!isApkFileValid(apkFile)) {
                 _updateState.value = UpdateState.Error("Downloaded file is incomplete or invalid APK.")
+                return
+            }
+
+            if (!isApkSignedBySameCertificate(apkFile)) {
+                _updateState.value = UpdateState.Error("Update rejected: APK is not signed with the official RDA App certificate.")
+                if (apkFile.exists()) apkFile.delete()
                 return
             }
 
